@@ -6,6 +6,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 import json
 import socket
+import struct
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -20,6 +21,7 @@ from ddp import DDPClient
 
 WIDTH = 64
 HEIGHT = 64
+HEADER = struct.Struct("!BBBBLH")
 
 
 class FakeDDPClient:
@@ -309,6 +311,35 @@ def _udp_listener() -> tuple[socket.socket, int]:
     return sock, sock.getsockname()[1]
 
 
+def _read_packets(sock: socket.socket, count: int) -> list[bytes]:
+    """Read a fixed number of datagrams."""
+    return [sock.recvfrom(2048)[0] for _ in range(count)]
+
+
+def test_ddp_packets_cover_the_frame() -> None:
+    """A 64x64 frame is 9 packets with the push flag on the last one only."""
+    rgb = bytes(i % 251 for i in range(WIDTH * HEIGHT * 3))
+    sock, port = _udp_listener()
+    try:
+        client = DDPClient("127.0.0.1", port)
+        assert run(client.send_image(rgb, WIDTH, HEIGHT))
+        packets = _read_packets(sock, 9)
+    finally:
+        sock.close()
+
+    rebuilt = bytearray(len(rgb))
+    pushes = []
+    for packet in packets:
+        flags, _seq, data_type, _dest, offset, length = HEADER.unpack(packet[:10])
+        assert data_type == ddp.DDP_TYPE_RGB24
+        assert len(packet) == 10 + length
+        rebuilt[offset : offset + length] = packet[10:]
+        pushes.append(bool(flags & ddp.DDP_FLAGS_PUSH))
+
+    assert bytes(rebuilt) == rgb
+    assert pushes == [False] * 8 + [True]
+
+
 def test_send_image_honours_prepare_device() -> None:
     """The HTTP prepare call only happens when prepare_device is true."""
     rgb = bytes(16 * 16 * 3)
@@ -325,6 +356,34 @@ def test_send_image_honours_prepare_device() -> None:
         client.prepare_wled_for_ddp.assert_awaited_once()
     finally:
         sock.close()
+
+
+def test_hostname_is_resolved_once() -> None:
+    """The address is cached across sends and cleared by a failed send."""
+    rgb = bytes(8 * 8 * 3)
+    sock, port = _udp_listener()
+    try:
+        client = DDPClient("localhost", port)
+
+        async def scenario() -> list[tuple[str, int]]:
+            loop = asyncio.get_running_loop()
+            calls: list[tuple[str, int]] = []
+            original = loop.getaddrinfo
+
+            async def counting(host: str, port: int, **kwargs: Any) -> Any:
+                calls.append((host, port))
+                return await original(host, port, **kwargs)
+
+            loop.getaddrinfo = counting  # type: ignore[method-assign]
+            for _ in range(3):
+                await client.send_image(rgb, 8, 8)
+            return calls
+
+        calls = run(scenario())
+    finally:
+        sock.close()
+
+    assert calls == [("localhost", port)]
 
 
 def _wled_apply_individual_leds(leds: list[tuple[int, int, int]], seg_i: list[Any]) -> None:

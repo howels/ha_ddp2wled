@@ -44,6 +44,7 @@ class DDPClient:
         """
         self.host = host
         self.port = port
+        self._address: tuple[str, int] | None = None
 
     async def prepare_wled_for_ddp(
         self,
@@ -274,6 +275,37 @@ class DDPClient:
         
         return header + rgb_data
 
+    async def _async_resolve(self, timeout: float) -> tuple[str, int]:
+        """
+        Resolve the device address without blocking the event loop.
+
+        `socket.sendto` with a hostname resolves the name on every call and
+        blocks the event loop while it does. The result is cached for the life
+        of the client and cleared when a send fails.
+
+        Raises:
+            OSError: If the host cannot be resolved within the timeout
+        """
+        if self._address is not None:
+            return self._address
+
+        loop = asyncio.get_running_loop()
+        try:
+            infos = await asyncio.wait_for(
+                loop.getaddrinfo(
+                    self.host,
+                    self.port,
+                    family=socket.AF_INET,
+                    type=socket.SOCK_DGRAM,
+                ),
+                timeout,
+            )
+        except (socket.gaierror, TimeoutError) as err:
+            raise OSError(f"Cannot resolve {self.host}: {err}") from err
+
+        self._address = infos[0][4]
+        return self._address
+
     async def send_image(
         self,
         rgb_data: bytes,
@@ -331,78 +363,60 @@ class DDPClient:
                     "continuing with DDP send anyway"
                 )
 
-        _LOGGER.info(
+        _LOGGER.debug(
             "Sending %dx%d image (%d pixels, %d bytes) via DDP to %s:%d",
             width, height, total_pixels, len(rgb_data), self.host, self.port
         )
         
-        # Open socket
+        address = await self._async_resolve(timeout)
+        loop = asyncio.get_running_loop()
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.settimeout(timeout)
-        
+        sock.setblocking(False)
+
+        num_packets = max(
+            1, (total_pixels + DDP_MAX_PIXELS_PER_PACKET - 1) // DDP_MAX_PIXELS_PER_PACKET
+        )
         try:
-            # Split data into packets if needed
-            if total_pixels <= DDP_MAX_PIXELS_PER_PACKET:
-                # Single packet - send entire image at once
-                _LOGGER.debug(
-                    "Sending single DDP packet to %s:%d (seq=0 offset=0 bytes=%d push=True)",
-                    self.host, self.port, len(rgb_data)
+            for packet_idx in range(num_packets):
+                start_pixel = packet_idx * DDP_MAX_PIXELS_PER_PACKET
+                end_pixel = min(start_pixel + DDP_MAX_PIXELS_PER_PACKET, total_pixels)
+                # The push flag on the last packet tells WLED to show the frame
+                push = packet_idx == num_packets - 1
+                packet = self._create_ddp_packet(
+                    rgb_data[start_pixel * 3 : end_pixel * 3],
+                    offset=start_pixel,
+                    sequence=packet_idx,
+                    push=push,
                 )
-                packet = self._create_ddp_packet(rgb_data, offset=0, sequence=0, push=True)
-                sock.sendto(packet, (self.host, self.port))
-            else:
-                # Multiple packets needed
-                num_packets = (total_pixels + DDP_MAX_PIXELS_PER_PACKET - 1) // DDP_MAX_PIXELS_PER_PACKET
-                _LOGGER.info("Splitting into %d DDP packets", num_packets)
-                
-                for packet_idx in range(num_packets):
-                    # Calculate pixel range for this packet
-                    start_pixel = packet_idx * DDP_MAX_PIXELS_PER_PACKET
-                    end_pixel = min((packet_idx + 1) * DDP_MAX_PIXELS_PER_PACKET, total_pixels)
-                    
-                    # Extract RGB data for this packet
-                    start_byte = start_pixel * 3
-                    end_byte = end_pixel * 3
-                    packet_data = rgb_data[start_byte:end_byte]
-                    
-                    # Push flag only on last packet
-                    push = (packet_idx == num_packets - 1)
-                    
-                    packet = self._create_ddp_packet(
-                        packet_data,
-                        offset=start_pixel,
-                        sequence=packet_idx,
-                        push=push,
-                    )
-                    
-                    _LOGGER.debug(
-                        "Sending packet %d/%d to %s:%d (seq=%d pixel_offset=%d byte_offset=%d pixels %d-%d bytes=%d push=%s)",
-                        packet_idx + 1,
-                        num_packets,
-                        self.host,
-                        self.port,
-                        packet_idx,
-                        start_pixel,
-                        start_byte,
-                        start_pixel,
-                        end_pixel - 1,
-                        len(packet_data),
-                        push,
-                    )
-                    
-                    sock.sendto(packet, (self.host, self.port))
-                    
+                _LOGGER.debug(
+                    "Sending packet %d/%d to %s:%d (pixels %d-%d push=%s)",
+                    packet_idx + 1,
+                    num_packets,
+                    self.host,
+                    self.port,
+                    start_pixel,
+                    end_pixel - 1,
+                    push,
+                )
+                await asyncio.wait_for(
+                    loop.sock_sendto(sock, packet, address), timeout
+                )
+                if not push:
                     # Small delay between packets to avoid overwhelming the device
-                    if packet_idx < num_packets - 1:
-                        await asyncio.sleep(0.001)  # 1ms delay
-            
-            _LOGGER.info("Successfully sent image via DDP")
+                    await asyncio.sleep(0.001)
+
+            _LOGGER.debug("Successfully sent image via DDP")
             return True
-            
-        except socket.timeout:
+
+        except TimeoutError as err:
+            self._address = None
             _LOGGER.error("Socket timeout sending to %s:%d", self.host, self.port)
-            raise OSError(f"Socket timeout sending to {self.host}:{self.port}")
+            raise OSError(
+                f"Socket timeout sending to {self.host}:{self.port}"
+            ) from err
         except OSError as err:
+            # Resolve the host again on the next send in case its address changed
+            self._address = None
             _LOGGER.error("Network error sending DDP to %s:%d: %s", self.host, self.port, err)
             raise
         finally:
