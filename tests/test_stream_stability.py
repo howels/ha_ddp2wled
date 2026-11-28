@@ -15,7 +15,7 @@ from PIL import Image
 import pytest
 
 import converter
-from converter import DDP2WLEDAPI
+from converter import DDP2WLEDAPI, ProcessingOptions
 import ddp
 from ddp import DDPClient
 
@@ -301,6 +301,30 @@ def test_persist_runs_when_prepare_fails(
     assert fake_ddp.persists == 2
     # Prepare is retried for every frame while it keeps failing.
     assert fake_ddp.prepare_calls == 2
+
+
+def test_processing_output_size(image_path: str) -> None:
+    """Processing returns one RGB24 triplet per pixel and scales brightness."""
+    with open(image_path, "rb") as file:
+        data = file.read()
+
+    full = DDP2WLEDAPI._process_image(
+        data, 16, 16, ProcessingOptions(brightness=255, gamma=1.0, auto_bright=False)
+    )
+    half = DDP2WLEDAPI._process_image(
+        data, 16, 16, ProcessingOptions(brightness=128, gamma=1.0, auto_bright=False)
+    )
+
+    assert len(full) == 16 * 16 * 3
+    assert len(half) == len(full)
+    factor = 128 / 255
+    assert half == bytes(int(value * factor) for value in full)
+
+
+def test_processing_rejects_invalid_image() -> None:
+    """Invalid image data raises ValueError."""
+    with pytest.raises(ValueError):
+        DDP2WLEDAPI._process_image(b"not an image", 16, 16, ProcessingOptions())
 
 
 def _udp_listener() -> tuple[socket.socket, int]:

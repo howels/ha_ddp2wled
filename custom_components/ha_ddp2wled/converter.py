@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
+from functools import partial
 import io
 import logging
 import os
 
 import aiohttp
-from PIL import Image
+from PIL import Image, ImageStat
 
 try:
     # Prefer package-relative import when available (Home Assistant)
@@ -32,6 +34,22 @@ PREPARE_TTL_SECONDS = 60.0
 
 # Consecutive failed keepalive sends before the keepalive gives up
 MAX_KEEPALIVE_ERRORS = 5
+
+
+@dataclass(frozen=True, slots=True)
+class ProcessingOptions:
+    """Image adjustments applied before an image is sent."""
+
+    brightness: int = 255
+    saturation: float = 1.0
+    contrast: float = 1.0
+    sharpen: float = 0.0
+    balance_r: float = 1.0
+    balance_g: float = 1.0
+    balance_b: float = 1.0
+    gamma: float = 0.5
+    auto_bright: bool = True
+    clip_hist_percent: float = 25.0
 
 
 class DDP2WLEDAPI:
@@ -197,6 +215,73 @@ class DDP2WLEDAPI:
                 "the display may revert after the realtime timeout",
                 ddp_client.host,
             )
+
+    @staticmethod
+    def _process_image(
+        image_data: bytes,
+        width: int,
+        height: int,
+        options: ProcessingOptions,
+    ) -> bytes:
+        """
+        Resize and adjust an image, returning RGB24 bytes.
+
+        This is CPU bound, so callers run it in an executor to keep the event
+        loop free for keepalive sends.
+
+        Raises:
+            ValueError: If the image cannot be opened
+        """
+        try:
+            img = Image.open(io.BytesIO(image_data))
+        except (OSError, ValueError, Image.DecompressionBombError) as err:
+            _LOGGER.error("Failed to open image for processing: %s", err)
+            raise ValueError(f"Failed to open image for processing: {err}") from err
+
+        _LOGGER.debug(
+            "Processing image: format=%s, size=%dx%d, mode=%s, target=%dx%d",
+            img.format, img.width, img.height, img.mode, width, height,
+        )
+        img = img.resize((width, height), Image.Resampling.LANCZOS)
+        if img.mode != "RGB":
+            img = img.convert("RGB")
+
+        # Flag images that are likely to produce a black or washed out display
+        channel_means = ImageStat.Stat(img).mean
+        avg_brightness = sum(channel_means) / len(channel_means)
+        _LOGGER.debug("Image stats: avg_brightness=%.1f", avg_brightness)
+        if avg_brightness > 240:
+            _LOGGER.info(
+                "Image appears very bright (avg=%.1f), auto_bright may over-correct",
+                avg_brightness,
+            )
+        elif avg_brightness < 15:
+            _LOGGER.info(
+                "Image appears very dark (avg=%.1f), it may show as black",
+                avg_brightness,
+            )
+
+        # WLEDVideoSync-style pipeline: gamma, auto brightness/contrast, filters
+        processed_img = ImageProcessor.process_image_for_led(
+            img,
+            saturation=options.saturation,
+            brightness=1.0,  # Legacy brightness is applied below
+            contrast=options.contrast,
+            sharpen=options.sharpen,
+            balance_r=options.balance_r,
+            balance_g=options.balance_g,
+            balance_b=options.balance_b,
+            gamma=options.gamma,
+            auto_bright=options.auto_bright,
+            clip_hist_percent=options.clip_hist_percent,
+        )
+
+        # Legacy brightness scaling, kept for compatibility
+        if options.brightness < 255:
+            factor = options.brightness / 255.0
+            processed_img = processed_img.point(lambda value: int(value * factor))
+
+        return processed_img.tobytes()
 
     def _validate_image_data(self, image_data: bytes, source: str) -> None:
         """
@@ -367,54 +452,11 @@ class DDP2WLEDAPI:
             # Load and validate image from URL or local file
             image_data = await self._load_image_data(image_source, session)
 
-            # Open image with PIL for processing
-            try:
-                img = Image.open(io.BytesIO(image_data))
-                # Note: Validation already done in _load_image_data, this is just for processing
-                _LOGGER.debug("Processing image: format=%s, size=%dx%d, mode=%s", 
-                             img.format, img.width, img.height, img.mode)
-                             
-                # Log basic image statistics for debugging black image issues
-                if img.mode == 'RGB' or img.mode == 'RGBA':
-                    pixels = list(img.getdata())
-                    if pixels:
-                        # Quick sample of pixel values for debugging
-                        sample_pixels = pixels[:min(100, len(pixels))]
-                        if img.mode == 'RGB':
-                            all_values = [val for pixel in sample_pixels for val in pixel]
-                        else:  # RGBA
-                            all_values = [val for pixel in sample_pixels for val in pixel[:3]]  # Ignore alpha
-                        
-                        if all_values:
-                            avg_brightness = sum(all_values) / len(all_values)
-                            _LOGGER.debug("Original image sample stats: avg_brightness=%.1f, sample_size=%d", 
-                                        avg_brightness, len(sample_pixels))
-                            
-                            # Warn about potentially problematic images
-                            if avg_brightness > 240:
-                                _LOGGER.info("Image appears very bright (avg=%.1f) - auto_bright may over-correct", avg_brightness)
-                            elif avg_brightness < 15:
-                                _LOGGER.info("Image appears very dark (avg=%.1f) - may result in black display", avg_brightness)
-                                
-            except Exception as err:
-                _LOGGER.error("Failed to open image for processing: %s", err)
-                raise ValueError(f"Failed to open image for processing: {err}") from err
-
-            # Resize image to target dimensions
-            _LOGGER.debug("Resizing image to %dx%d", width, height)
-            img = img.resize((width, height), Image.Resampling.LANCZOS)
-            
-            # Convert to RGB mode (remove alpha channel if present)
-            if img.mode != "RGB":
-                _LOGGER.debug("Converting image from %s to RGB mode", img.mode)
-                img = img.convert("RGB")
-            
-            # Apply WLEDVideoSync-style image processing pipeline
-            # This includes gamma correction, auto brightness/contrast, and filters
-            processed_img = ImageProcessor.process_image_for_led(
-                img,
+            # Resize and adjust off the event loop so keepalive sends are not delayed
+            loop = asyncio.get_running_loop()
+            options = ProcessingOptions(
+                brightness=brightness,
                 saturation=saturation,
-                brightness=1.0,  # Will apply legacy brightness separately
                 contrast=contrast,
                 sharpen=sharpen,
                 balance_r=balance_r,
@@ -424,29 +466,15 @@ class DDP2WLEDAPI:
                 auto_bright=auto_bright,
                 clip_hist_percent=clip_hist_percent,
             )
-            
-            # Apply legacy brightness scaling (for compatibility)
-            if brightness < 255:
-                brightness_factor = brightness / 255.0
-                _LOGGER.debug("Applying legacy brightness factor: %.2f", brightness_factor)
-                pixels = processed_img.load()
-                for y in range(height):
-                    for x in range(width):
-                        r, g, b = pixels[x, y]
-                        pixels[x, y] = (
-                            int(r * brightness_factor),
-                            int(g * brightness_factor),
-                            int(b * brightness_factor),
-                        )
-            
-            # Convert image to RGB byte array
-            rgb_data = processed_img.tobytes()
-            
-            _LOGGER.info(
+            rgb_data = await loop.run_in_executor(
+                None, partial(self._process_image, image_data, width, height, options)
+            )
+
+            _LOGGER.debug(
                 "Converted image to RGB24: %d bytes for %dx%d image",
                 len(rgb_data), width, height
             )
-            
+
             # Stop the previous keepalive before the new frame goes out. A
             # running keepalive would otherwise interleave packets of the old
             # frame with the new one.
