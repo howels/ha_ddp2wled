@@ -292,15 +292,21 @@ class DDPClient:
                 f"for {width}x{height} image, got {len(rgb_data)} bytes"
             )
         
-        # Prepare WLED device via HTTP API to ensure DDP data persists
-        # Always prepare the device to ensure proper live mode is enabled
-        _LOGGER.debug("Preparing WLED device for DDP streaming to ensure persistence")
-        prep_success = await self.prepare_wled_for_ddp(segment_id, timeout=timeout)
-        if not prep_success:
-            _LOGGER.warning(
-                "Failed to prepare WLED device for live mode, continuing with DDP send anyway"
+        # The HTTP prepare call sets WLED to generic realtime mode. The next
+        # DDP packet then resets WLED's push tracking and every packet of the
+        # frame is drawn, so callers that stream repeatedly prepare once and
+        # pass prepare_device=False for each frame.
+        if prepare_device:
+            _LOGGER.debug("Preparing WLED device for DDP streaming")
+            prep_success = await self.prepare_wled_for_ddp(
+                segment_id, timeout=timeout
             )
-        
+            if not prep_success:
+                _LOGGER.warning(
+                    "Failed to prepare WLED device for live mode, "
+                    "continuing with DDP send anyway"
+                )
+
         _LOGGER.info(
             "Sending %dx%d image (%d pixels, %d bytes) via DDP to %s:%d",
             width, height, total_pixels, len(rgb_data), self.host, self.port

@@ -112,6 +112,14 @@ data:
 ```
 
 
+## How the stream stays stable
+
+- The first frame sent to a device sends one HTTP request (`live: true`) that makes WLED hold the last frame until you call `ha_ddp2wled.stop_ddp_stream`.
+- Later frames and keepalive sends use DDP only. Repeating the HTTP request for every frame makes WLED draw partial frames, which shows as flicker.
+- The HTTP request is repeated only after 60 seconds without a send, or after `stop_ddp_stream`.
+- A new image replaces the running keepalive for that device before its first packet is sent, so packets of two frames never mix.
+- Keepalive continues after a failed send and stops after five failed sends in a row.
+
 ## Reference: WLEDVideoSync upstream architecture
 This integration is derived from the upstream [zak-45/WLEDVideoSync](https://github.com/zak-45/WLEDVideoSync) project. The relevant pieces there include:
 - `src/net/ddp_queue.py`: `DDPDevice` handles UDP socket creation, queuing, retry logic, and packetizing RGB data into DDP-compliant packets.
