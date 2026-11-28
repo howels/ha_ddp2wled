@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+import json
 import socket
 from typing import Any
 from unittest.mock import AsyncMock
@@ -14,6 +15,7 @@ import pytest
 
 import converter
 from converter import DDP2WLEDAPI
+import ddp
 from ddp import DDPClient
 
 WIDTH = 64
@@ -261,6 +263,44 @@ def test_keepalive_stops_after_repeated_errors(
     assert 1000 - fake_ddp.fail_sends == converter.MAX_KEEPALIVE_ERRORS
 
 
+def test_persist_skipped_when_locked(
+    fake_ddp: type[FakeDDPClient], image_path: str
+) -> None:
+    """The realtime lock holds the frame, so no state write happens."""
+
+    async def scenario() -> None:
+        api = DDP2WLEDAPI()
+        assert await _send(api, image_path, keepalive_seconds=0)
+        assert await _send(api, image_path, keepalive_seconds=0.3, keepalive_interval=0.1)
+        await asyncio.sleep(0.5)
+        await api.async_close()
+
+    run(scenario())
+
+    assert fake_ddp.persists == 0
+
+
+def test_persist_runs_when_prepare_fails(
+    fake_ddp: type[FakeDDPClient], image_path: str
+) -> None:
+    """Without the lock, the final frame is written to the segment."""
+    fake_ddp.prepare_result = False
+
+    async def scenario() -> None:
+        api = DDP2WLEDAPI()
+        assert await _send(api, image_path, keepalive_seconds=0)
+        assert fake_ddp.persists == 1
+        assert await _send(api, image_path, keepalive_seconds=0.3, keepalive_interval=0.1)
+        await asyncio.sleep(0.5)
+        await api.async_close()
+
+    run(scenario())
+
+    assert fake_ddp.persists == 2
+    # Prepare is retried for every frame while it keeps failing.
+    assert fake_ddp.prepare_calls == 2
+
+
 def _udp_listener() -> tuple[socket.socket, int]:
     """Bind a UDP socket on an ephemeral loopback port."""
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -285,3 +325,77 @@ def test_send_image_honours_prepare_device() -> None:
         client.prepare_wled_for_ddp.assert_awaited_once()
     finally:
         sock.close()
+
+
+def _wled_apply_individual_leds(leds: list[tuple[int, int, int]], seg_i: list[Any]) -> None:
+    """Mirror the parsing of the `i` array in WLED deserializeSegment."""
+    start = stop = 0
+    state = 0
+    for item in seg_i:
+        if isinstance(item, int):
+            if not state:
+                start = abs(item)
+            else:
+                stop = abs(item)
+            state += 1
+            continue
+        if isinstance(item, list):
+            # WLED copies the elements of the array as integers
+            rgb = [value if isinstance(value, int) else 0 for value in item][:3]
+            rgb += [0] * (3 - len(rgb))
+        else:
+            rgb = [int(item[idx : idx + 2], 16) for idx in (0, 2, 4)]
+        if state < 2 or stop <= start:
+            stop = start + 1
+        while start < stop:
+            leds[start] = (rgb[0] & 0xFF, rgb[1], rgb[2])
+            start += 1
+        state = 0
+
+
+def test_apply_frame_state_sets_every_pixel_in_small_requests() -> None:
+    """The persist payloads rebuild the frame and stay small."""
+    rgb = bytes((i * 7) % 256 for i in range(WIDTH * HEIGHT * 3))
+    bodies: list[bytes] = []
+
+    async def state(request: web.Request) -> web.Response:
+        bodies.append(await request.read())
+        return web.json_response({"success": True})
+
+    async def scenario() -> bool:
+        async with fake_wled(state) as host:
+            return await DDPClient(host).apply_frame_state(rgb, segment_id=2)
+
+    assert run(scenario())
+
+    assert len(bodies) == WIDTH * HEIGHT // ddp.PERSIST_CHUNK_PIXELS
+    assert max(len(body) for body in bodies) < 4096
+
+    leds: list[tuple[int, int, int]] = [(0, 0, 0)] * (WIDTH * HEIGHT)
+    for index, body in enumerate(bodies):
+        payload = json.loads(body)
+        segment = payload["seg"][0]
+        assert segment["id"] == 2
+        assert ("on" in payload) == (index == 0)
+        assert ("fx" in segment) == (index == 0)
+        _wled_apply_individual_leds(leds, segment["i"])
+
+    expected = [tuple(rgb[i * 3 : i * 3 + 3]) for i in range(WIDTH * HEIGHT)]
+    assert leds == expected
+
+
+def test_apply_frame_state_stops_on_http_error() -> None:
+    """A rejected request ends the persist and reports failure."""
+    rgb = bytes(WIDTH * HEIGHT * 3)
+    requests: list[int] = []
+
+    async def state(_request: web.Request) -> web.Response:
+        requests.append(1)
+        return web.Response(status=500)
+
+    async def scenario() -> bool:
+        async with fake_wled(state) as host:
+            return await DDPClient(host).apply_frame_state(rgb)
+
+    assert run(scenario()) is False
+    assert len(requests) == 1

@@ -171,6 +171,33 @@ class DDP2WLEDAPI:
         self._prepared_hosts.pop(host, None)
         return False
 
+    async def _async_persist_frame(
+        self,
+        ddp_client: DDPClient,
+        rgb_data: bytes,
+        segment_id: int,
+        timeout: int,
+    ) -> None:
+        """
+        Write the final frame into the WLED segment.
+
+        This is a fallback for devices that could not be prepared. With the
+        realtime lock the frame stays on the display until the stream stops,
+        and a persisted frame would freeze the segment so that it keeps the
+        image after `live: false`. Callers therefore skip it when the device
+        is locked.
+        """
+        if await ddp_client.apply_frame_state(
+            rgb_data, segment_id=segment_id, timeout=timeout
+        ):
+            _LOGGER.info("Persisted final DDP frame to %s", ddp_client.host)
+        else:
+            _LOGGER.warning(
+                "Could not persist final DDP frame to %s, "
+                "the display may revert after the realtime timeout",
+                ddp_client.host,
+            )
+
     def _validate_image_data(self, image_data: bytes, source: str) -> None:
         """
         Validate that image data is not empty and is a valid image.
@@ -426,7 +453,7 @@ class DDP2WLEDAPI:
             await self._cancel_keepalive_task(wled_host)
 
             ddp_client = DDPClient(wled_host)
-            await self._async_prepare_stream(
+            locked = await self._async_prepare_stream(
                 ddp_client, wled_host, segment_id, timeout
             )
             success = await ddp_client.send_image(
@@ -453,18 +480,12 @@ class DDP2WLEDAPI:
                         timeout=timeout,
                         keepalive_seconds=keepalive_seconds,
                         keepalive_interval=keepalive_interval,
+                        persist_when_done=not locked,
                     )
-                else:
-                    # No keepalive: persist the frame immediately
-                    try:
-                        await ddp_client.apply_frame_state(
-                            rgb_data,
-                            segment_id=segment_id,
-                            timeout=timeout,
-                        )
-                        _LOGGER.info("Successfully persisted final DDP frame without keepalive")
-                    except Exception as err:
-                        _LOGGER.warning("Failed to persist final frame without keepalive: %s", err)
+                elif not locked:
+                    await self._async_persist_frame(
+                        ddp_client, rgb_data, segment_id, timeout
+                    )
             else:
                 _LOGGER.error("Failed to send image via DDP to %s", wled_host)
 
@@ -491,6 +512,7 @@ class DDP2WLEDAPI:
         timeout: int,
         keepalive_seconds: float,
         keepalive_interval: float,
+        persist_when_done: bool,
     ) -> None:
         """Start the background task that re-sends the frame over DDP only."""
         host = ddp_client.host
@@ -500,7 +522,6 @@ class DDP2WLEDAPI:
             end_time = loop.time() + keepalive_seconds
             sends = 0
             errors = 0
-            finished_normally = False
             try:
                 while loop.time() < end_time:
                     try:
@@ -533,26 +554,20 @@ class DDP2WLEDAPI:
                     if remaining <= 0:
                         break
                     await asyncio.sleep(min(keepalive_interval, remaining))
-                finished_normally = True
             except asyncio.CancelledError:
                 _LOGGER.debug("DDP keepalive task cancelled")
                 raise
             finally:
-                if finished_normally:
-                    # Persist the final frame when the keepalive window ends
-                    try:
-                        await ddp_client.apply_frame_state(
-                            rgb_data,
-                            segment_id=segment_id,
-                            timeout=timeout,
-                        )
-                        _LOGGER.info("Successfully persisted final DDP frame after keepalive window")
-                    except Exception as err:
-                        _LOGGER.warning("Failed to persist final frame after keepalive: %s", err)
                 _LOGGER.debug(
                     "DDP keepalive finished after %d refreshes (%.1fs window)",
                     sends,
                     keepalive_seconds,
+                )
+            # A cancelled keepalive re-raises above, so this only runs when the
+            # window ends or the keepalive gives up.
+            if persist_when_done:
+                await self._async_persist_frame(
+                    ddp_client, rgb_data, segment_id, timeout
                 )
 
         task = asyncio.create_task(_keepalive())

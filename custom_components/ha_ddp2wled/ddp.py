@@ -5,6 +5,7 @@ import asyncio
 import logging
 import socket
 import struct
+from typing import Any
 
 import aiohttp
 
@@ -23,6 +24,11 @@ DDP_TYPE_RGB24 = 0x0B  # RGB data type (24-bit) per DDP spec
 # This matches upstream behavior but may exceed the ~1400-byte fragmentation guideline
 # on some networks.
 DDP_MAX_PIXELS_PER_PACKET = 480
+
+# Pixels per HTTP request when persisting a frame. WLED parses each request
+# body into a fixed-size JSON document, so a whole 64x64 frame (tens of KB)
+# can exceed the limit on small devices. 256 pixels is about 2.3 KB.
+PERSIST_CHUNK_PIXELS = 256
 
 
 class DDPClient:
@@ -124,62 +130,80 @@ class DDPClient:
             )
 
         led_count = len(rgb_data) // 3
-        
-        # Convert RGB data to WLED individual LED format
-        # WLED expects format: [index, [r, g, b]]
-        led_data = []
-        for idx in range(led_count):
-            r = rgb_data[idx * 3]
-            g = rgb_data[idx * 3 + 1] 
-            b = rgb_data[idx * 3 + 2]
-            led_data.append([idx, [r, g, b]])
-
-        payload = {
-            "on": True,
-            "seg": [
-                {
-                    "id": segment_id,
-                    "i": led_data,  # Individual LED colors
-                    "fx": 0,        # Solid effect for individual LED control
-                }
-            ],
-        }
+        payloads = self._build_persist_payloads(rgb_data, segment_id)
 
         url = f"http://{self.host}/json/state"
         _LOGGER.debug(
-            "Persisting final frame to %s segment %d via POST %s (leds=%d)",
+            "Persisting final frame to %s segment %d via POST %s "
+            "(leds=%d, requests=%d)",
             self.host,
             segment_id,
             url,
             led_count,
+            len(payloads),
         )
 
         try:
             async with aiohttp.ClientSession() as session:
-                async with session.post(
-                    url,
-                    json=payload,
-                    timeout=aiohttp.ClientTimeout(total=timeout),
-                ) as response:
-                    if response.status == 200:
-                        _LOGGER.debug("Persisted final frame to WLED state")
-                        return True
-                    _LOGGER.debug(
-                        "Failed to persist final frame to WLED: HTTP %d %s",
-                        response.status,
-                        response.reason,
-                    )
-                    return False
-        except aiohttp.ClientError as err:
+                for payload in payloads:
+                    async with session.post(
+                        url,
+                        json=payload,
+                        timeout=aiohttp.ClientTimeout(total=timeout),
+                    ) as response:
+                        if response.status != 200:
+                            _LOGGER.debug(
+                                "Failed to persist final frame to WLED: HTTP %d %s",
+                                response.status,
+                                response.reason,
+                            )
+                            return False
+        except (aiohttp.ClientError, OSError) as err:
             _LOGGER.debug(
                 "Network error persisting final frame to %s: %s", self.host, err
             )
             return False
-        except Exception as err:
-            _LOGGER.debug(
-                "Unexpected error persisting final frame to %s: %s", self.host, err
-            )
-            return False
+
+        _LOGGER.debug("Persisted final frame to WLED state")
+        return True
+
+    @staticmethod
+    def _build_persist_payloads(
+        rgb_data: bytes, segment_id: int
+    ) -> list[dict[str, Any]]:
+        """
+        Build WLED JSON state payloads that set every pixel of a segment.
+
+        WLED reads the `i` array as a sequence of hex colors. A leading integer
+        sets the index of the first color, and each following color advances
+        the index by one. The first request also turns the device on and
+        selects the solid effect. WLED freezes and clears the segment when it
+        first receives `i`, so later requests only add pixels.
+
+        Args:
+            rgb_data: RGB pixel data (R,G,B,R,G,B,...)
+            segment_id: WLED segment ID
+
+        Returns:
+            One payload per chunk of PERSIST_CHUNK_PIXELS pixels
+        """
+        led_count = len(rgb_data) // 3
+        payloads: list[dict[str, Any]] = []
+        for start in range(0, led_count, PERSIST_CHUNK_PIXELS):
+            stop = min(start + PERSIST_CHUNK_PIXELS, led_count)
+            colors: list[Any] = [
+                rgb_data[idx * 3 : idx * 3 + 3].hex().upper()
+                for idx in range(start, stop)
+            ]
+            segment: dict[str, Any] = {"id": segment_id}
+            if start == 0:
+                segment["fx"] = 0
+                segment["i"] = colors
+                payloads.append({"on": True, "seg": [segment]})
+            else:
+                segment["i"] = [start, *colors]
+                payloads.append({"seg": [segment]})
+        return payloads
 
     def _create_ddp_header(
         self,

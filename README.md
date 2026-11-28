@@ -119,6 +119,7 @@ data:
 - The HTTP request is repeated only after 60 seconds without a send, or after `stop_ddp_stream`.
 - A new image replaces the running keepalive for that device before its first packet is sent, so packets of two frames never mix.
 - Keepalive continues after a failed send and stops after five failed sends in a row.
+- When the HTTP request fails, the integration writes the final frame into the WLED segment in small requests so the image survives the realtime timeout. With the realtime hold in place this write is skipped.
 
 ## Reference: WLEDVideoSync upstream architecture
 This integration is derived from the upstream [zak-45/WLEDVideoSync](https://github.com/zak-45/WLEDVideoSync) project. The relevant pieces there include:
